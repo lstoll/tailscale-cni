@@ -120,7 +120,11 @@ Notes:
 
 - Only tailnet traffic arriving on `tailscale0` is DNAT'd. A pod in the cluster
   reaches the Service over the tailnet like any other client.
-- IPv4 VIPs only for now.
+- IPv4 only. Pods are IPv4, and nftables can't NAT between families, so the
+  Service's IPv6 VIP isn't DNAT'd and connections to it are refused right away.
+  MagicDNS still returns the AAAA record. Clients that try every address (curl,
+  Go's `net.Dial`, Happy Eyeballs) fall back to IPv4 within milliseconds, but a
+  client that dials only one address must use IPv4 (e.g. Go's `tcp4`).
 - The driver only touches Tun-mode serve config entries for Services it
   manages, and leaves your own `tailscale serve` config alone. If a Service is
   deleted while the driver isn't running, it stays advertised on that node;
