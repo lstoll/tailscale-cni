@@ -16,8 +16,17 @@ const (
 	natChainName   = "masq"
 	fwdChainName   = "pod-ingress"
 	nodeSetName    = "cluster_nodes"
+	svcChainName   = "svc-dnat"
+	guardChainName = "pod-guard"
 	ifnameSize     = 16   // IFNAMSIZ on Linux
 	ctStatusDstNAT = 0x20 // IPS_DST_NAT
+	nfprotoIPv4    = 2    // NFPROTO_IPV4
+	numgenRandom   = 1    // NFT_NG_RANDOM
+
+	// tailnetCtMark is set on connections DNAT'd from a Tailscale Service
+	// VIP. tailscaled keeps its ct mark bits in 0xff0000, and kube-proxy and
+	// kube-router use the low bits of the packet mark.
+	tailnetCtMark = 0x01000000
 )
 
 // apply rebuilds the whole table from s in a single atomic transaction, so
@@ -36,6 +45,12 @@ func apply(s *state) error {
 	conn.AddTable(table)
 
 	addNAT(conn, table, s)
+	addGuard(conn, table, s)
+	if len(s.Services) > 0 {
+		if err := addServiceDNAT(conn, table, s); err != nil {
+			return err
+		}
+	}
 	if s.IngressIsolation {
 		if err := addIngress(conn, table, s); err != nil {
 			return err
@@ -71,6 +86,100 @@ func addNAT(conn *nftables.Conn, table *nftables.Table, s *state) {
 		matchIfname(expr.MetaKeyOIFNAME, expr.CmpOpNeq, s.Bridge),
 		[]expr.Any{&expr.Masq{}},
 	)})
+}
+
+// addServiceDNAT DNATs traffic arriving from the tailnet for a Tailscale
+// Service VIP to the local pods backing it. With one backend it's a single
+// dnat; with several, numgen picks one at random through a verdict map, the
+// same way kube-proxy's nftables mode does. Only tailscale0 traffic is
+// matched: a local pod hitting the VIP goes via the tailnet like any other
+// client, which avoids hairpin NAT on the bridge.
+//
+// The DNAT'd traffic passes the pod ingress filter via its ct status dnat
+// rule, and keeps the tailnet client's source IP.
+func addServiceDNAT(conn *nftables.Conn, table *nftables.Table, s *state) error {
+	chain := conn.AddChain(&nftables.Chain{
+		Name:     svcChainName,
+		Table:    table,
+		Type:     nftables.ChainTypeNAT,
+		Hooknum:  nftables.ChainHookPrerouting,
+		Priority: nftables.ChainPriorityNATDest,
+	})
+	for i, svc := range s.Services {
+		match := concat(
+			matchIfname(expr.MetaKeyIIFNAME, expr.CmpOpEq, s.TailscaleIface),
+			matchAddr(daddrOffset, svc.VIP),
+			matchL4Dport(svc.Proto, svc.Port),
+			setCtMarkBits(tailnetCtMark),
+		)
+		if len(svc.Backends) == 1 {
+			conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: concat(match, dnatTo(svc.Backends[0]))})
+			continue
+		}
+
+		// One chain per backend, and a map from a random index to a goto.
+		vmap := &nftables.Set{
+			Table:    table,
+			Name:     fmt.Sprintf("svc%d", i),
+			IsMap:    true,
+			KeyType:  nftables.TypeInteger,
+			DataType: nftables.TypeVerdict,
+			// numgen writes its result in host order.
+			KeyByteOrder: binaryutil.NativeEndian,
+		}
+		elems := make([]nftables.SetElement, 0, len(svc.Backends))
+		for j, be := range svc.Backends {
+			epChain := conn.AddChain(&nftables.Chain{Name: fmt.Sprintf("svc%d-ep%d", i, j), Table: table})
+			conn.AddRule(&nftables.Rule{Table: table, Chain: epChain, Exprs: dnatTo(be)})
+			elems = append(elems, nftables.SetElement{
+				Key:         binaryutil.NativeEndian.PutUint32(uint32(j)),
+				VerdictData: &expr.Verdict{Kind: expr.VerdictGoto, Chain: epChain.Name},
+			})
+		}
+		if err := conn.AddSet(vmap, elems); err != nil {
+			return fmt.Errorf("add map %s: %w", vmap.Name, err)
+		}
+		conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: concat(match, []expr.Any{
+			&expr.Numgen{Register: 1, Modulus: uint32(len(svc.Backends)), Type: numgenRandom},
+			&expr.Lookup{SourceRegister: 1, SetName: vmap.Name, SetID: vmap.ID, IsDestRegSet: true, DestRegister: 0},
+		})})
+	}
+	return nil
+}
+
+// addGuard drops pod traffic with a spoofed source, and traffic to
+// tailnet-only pod ports that didn't come through a Tailscale Service VIP.
+// Unlike the ingress filter it also covers traffic between pods on this node
+// (bridged traffic reaches the forward hook via br_netfilter). Traffic from
+// the host itself (kubelet probes, hostNetwork pods) uses OUTPUT and isn't
+// affected.
+func addGuard(conn *nftables.Conn, table *nftables.Table, s *state) {
+	policy := nftables.ChainPolicyAccept
+	chain := conn.AddChain(&nftables.Chain{
+		Name:     guardChainName,
+		Table:    table,
+		Type:     nftables.ChainTypeFilter,
+		Hooknum:  nftables.ChainHookForward,
+		Priority: nftables.ChainPriorityFilter,
+		Policy:   &policy,
+	})
+	drop := concat([]expr.Any{&expr.Counter{}}, verdict(expr.VerdictDrop))
+
+	// Pods only ever send from their own IP. (Un-NAT of replies to DNAT'd
+	// connections happens in postrouting, after this.)
+	conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: concat(
+		matchIfname(expr.MetaKeyIIFNAME, expr.CmpOpEq, s.Bridge),
+		matchPrefixNeq(saddrOffset, s.PodCIDR),
+		drop,
+	)})
+	for _, k := range s.TailnetOnly {
+		conn.AddRule(&nftables.Rule{Table: table, Chain: chain, Exprs: concat(
+			matchAddr(daddrOffset, k.Addr),
+			matchL4Dport(k.Proto, k.Port),
+			matchCtMarkUnset(tailnetCtMark),
+			drop,
+		)})
+	}
 }
 
 // addIngress filters traffic routed into the pod bridge from another
@@ -161,6 +270,66 @@ func matchPrefix(offset uint32, p netip.Prefix) []expr.Any {
 		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: 4},
 		&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: netmask4(p.Bits()), Xor: []byte{0, 0, 0, 0}},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: p.Masked().Addr().AsSlice()},
+	}
+}
+
+// matchPrefixNeq matches when the IPv4 header address at offset is outside p.
+func matchPrefixNeq(offset uint32, p netip.Prefix) []expr.Any {
+	e := matchPrefix(offset, p)
+	e[len(e)-1].(*expr.Cmp).Op = expr.CmpOpNeq
+	return e
+}
+
+// setCtMarkBits ORs bits into the connection's ct mark.
+func setCtMarkBits(bits uint32) []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1, DestRegister: 1, Len: 4,
+			Mask: binaryutil.NativeEndian.PutUint32(^bits),
+			Xor:  binaryutil.NativeEndian.PutUint32(bits),
+		},
+		&expr.Ct{Key: expr.CtKeyMARK, Register: 1, SourceRegister: true},
+	}
+}
+
+// matchCtMarkUnset matches when none of bits are set in the ct mark.
+func matchCtMarkUnset(bits uint32) []expr.Any {
+	return []expr.Any{
+		&expr.Ct{Key: expr.CtKeyMARK, Register: 1},
+		&expr.Bitwise{
+			SourceRegister: 1, DestRegister: 1, Len: 4,
+			Mask: binaryutil.NativeEndian.PutUint32(bits),
+			Xor:  binaryutil.NativeEndian.PutUint32(0),
+		},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.NativeEndian.PutUint32(0)},
+	}
+}
+
+// matchAddr matches the IPv4 header address at offset (saddr/daddr) exactly.
+func matchAddr(offset uint32, a netip.Addr) []expr.Any {
+	return []expr.Any{
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: offset, Len: 4},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: a.AsSlice()},
+	}
+}
+
+// matchL4Dport matches the transport protocol and destination port.
+func matchL4Dport(proto Proto, port uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{byte(proto)}},
+		&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: binaryutil.BigEndian.PutUint16(port)},
+	}
+}
+
+// dnatTo rewrites the destination to ap.
+func dnatTo(ap netip.AddrPort) []expr.Any {
+	return []expr.Any{
+		&expr.Immediate{Register: 1, Data: ap.Addr().AsSlice()},
+		&expr.Immediate{Register: 2, Data: binaryutil.BigEndian.PutUint16(ap.Port())},
+		&expr.NAT{Type: expr.NATTypeDestNAT, Family: nfprotoIPv4, RegAddrMin: 1, RegProtoMin: 2, Specified: true},
 	}
 }
 

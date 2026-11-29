@@ -19,10 +19,12 @@ import (
 	"github.com/lstoll/tailscale-cni/internal/controller"
 	"github.com/lstoll/tailscale-cni/internal/firewall"
 	"github.com/lstoll/tailscale-cni/internal/routes"
+	"github.com/lstoll/tailscale-cni/internal/services"
 	"github.com/lstoll/tailscale-cni/internal/tailscale"
 	"tailscale.com/types/preftype"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
@@ -41,6 +43,7 @@ func main() {
 	netfilterMode := flag.String("tailscale-netfilter-mode", defaultEnv("TAILSCALE_NETFILTER_MODE", ""), "If set (on, nodivert, off), set tailscaled's netfilter mode. nodivert keeps tailscaled's chains out of FORWARD/INPUT/POSTROUTING so they can't bypass network policy. Empty leaves it unchanged")
 	ingressIsolation := flag.Bool("pod-ingress-isolation", defaultEnv("POD_INGRESS_ISOLATION", "true") == "true", "Drop traffic into pods unless it's from another pod, another cluster node, a reply, a Service/hostPort, or -pod-ingress-allow")
 	ingressAllow := flag.String("pod-ingress-allow", defaultEnv("POD_INGRESS_ALLOW", ""), "Comma-separated IPv4 CIDRs allowed to reach pods directly when -pod-ingress-isolation is on (e.g. an admin's tailnet IP)")
+	serviceClass := flag.String("service-lb-class", defaultEnv("SERVICE_LB_CLASS", services.DefaultLoadBalancerClass), "Host Tailscale Services for LoadBalancer Services with this loadBalancerClass. Empty disables")
 	resyncPeriod := flag.Duration("resync-period", 30*time.Minute, "How often to full resync node cache (informer resync)")
 	flag.Parse()
 
@@ -129,6 +132,15 @@ func main() {
 			}
 		}
 	}()
+
+	if *serviceClass != "" {
+		kube, err := kubernetes.NewForConfig(kubeConfig)
+		if err != nil {
+			log.Fatalf("kube client: %v", err)
+		}
+		svcCtrl := services.New(kube, tsClient, fw, *serviceClass, *nodeName)
+		go svcCtrl.Run(ctx, *resyncPeriod)
+	}
 
 	ctrl.Run(ctx)
 }

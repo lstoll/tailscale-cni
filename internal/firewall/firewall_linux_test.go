@@ -40,6 +40,21 @@ func TestApplyKernel(t *testing.T) {
 		t.Fatalf("second apply: %v", err)
 	}
 
+	// Third apply adds Tailscale Service DNAT, one single- and one multi-backend.
+	if err := m.SetServices([]ServiceDNAT{
+		{VIP: netip.MustParseAddr("100.100.1.1"), Proto: ProtoTCP, Port: 443, Backends: []netip.AddrPort{
+			netip.MustParseAddrPort("10.42.6.5:8443"),
+		}},
+		{VIP: netip.MustParseAddr("100.100.1.2"), Proto: ProtoUDP, Port: 53, Backends: []netip.AddrPort{
+			netip.MustParseAddrPort("10.42.6.7:5353"), netip.MustParseAddrPort("10.42.6.6:5353"),
+		}},
+	}, []PortKey{
+		{Addr: netip.MustParseAddr("10.42.6.5"), Proto: ProtoTCP, Port: 8443},
+		{Addr: netip.MustParseAddr("10.42.6.8"), Proto: ProtoUDP, Port: 5353}, // not ready yet
+	}); err != nil {
+		t.Fatalf("services apply: %v", err)
+	}
+
 	out, err := exec.Command("nft", "list", "table", "ip", tableName).CombinedOutput()
 	if err != nil {
 		t.Fatalf("nft list: %v\n%s", err, out)
@@ -55,6 +70,16 @@ func TestApplyKernel(t *testing.T) {
 		`ip saddr 100.89.18.80 accept`,
 		`drop`,
 		`100.64.0.1`,
+		`ip daddr 100.100.1.1`,
+		`dport 443 ct mark set ct mark | 0x01000000 dnat to 10.42.6.5:8443`,
+		`ip daddr 100.100.1.2`,
+		`numgen random mod 2 vmap @svc1`,
+		`dnat to 10.42.6.6:5353`,
+		`dnat to 10.42.6.7:5353`,
+		`ct mark set ct mark | 0x01000000`,
+		`iifname "cni0" ip saddr != 10.42.6.0/24 counter`,
+		`ip daddr 10.42.6.5 tcp dport 8443 ct mark & 0x01000000 == 0x00000000 counter`,
+		`ip daddr 10.42.6.8 udp dport 5353 ct mark & 0x01000000 == 0x00000000 counter`,
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("ruleset missing %q", want)

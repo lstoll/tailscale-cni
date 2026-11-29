@@ -98,14 +98,22 @@ metadata:
   name: tailscale-cni
   namespace: kube-system
 ---
-# RBAC: tailscale-cni needs to list/watch nodes (for our pod CIDR and other nodes' routes).
+# RBAC: tailscale-cni needs to list/watch nodes (for our pod CIDR and other
+# nodes' routes), and Services/EndpointSlices to host Tailscale Services, plus
+# Service status to publish their MagicDNS name.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: tailscale-cni
 rules:
   - apiGroups: [""]
-    resources: ["nodes"]
+    resources: ["nodes", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["services/status"]
+    verbs: ["update"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

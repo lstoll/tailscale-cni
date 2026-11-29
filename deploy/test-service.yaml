@@ -1,0 +1,39 @@
+# Example Tailscale Service: svc:test-web, served by pods on whichever nodes
+# run them. Define svc:test-web (TCP 80) in the admin console first, and allow
+# tag:tailscale-cni-dev to host it via autoApprovers.services (see README).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-web
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: test-web }
+  template:
+    metadata:
+      labels: { app: test-web }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: web
+          image: busybox:1.36
+          command: ["sh", "-c", "echo \"hello from $(hostname)\" > /tmp/index.html && httpd -f -p 8080 -h /tmp"]
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            tcpSocket: { port: http }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-web
+  namespace: default
+spec:
+  type: LoadBalancer
+  loadBalancerClass: tailscale-cni/service
+  allocateLoadBalancerNodePorts: false
+  selector: { app: test-web }
+  ports:
+    - { name: http, port: 80, targetPort: http }

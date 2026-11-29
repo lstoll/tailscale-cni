@@ -54,11 +54,85 @@ the pod CIDR, and only the cluster's tag should be in `autoApprovers` for it.
 Tailscale only accepts a packet from a pod-CIDR source if the sending peer is
 approved to route that subnet, so `autoApprovers` decides who can claim to be a pod.
 
+## Tailscale Services
+
+A `LoadBalancer` Service with `loadBalancerClass: tailscale-cni/service` is
+published as a [Tailscale Service](https://tailscale.com/docs/features/tailscale-services).
+Each node advertises it while that node has a ready endpoint for it, so
+Tailscale spreads clients across those nodes, and a node whose pods fail
+readiness or are drained stops advertising. Traffic for the Service's VIP is
+DNAT'd straight to the local pods, so pods see the tailnet client's real IP
+(NetworkPolicy applies) and both TCP and UDP work. TLS is up to the pod.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web                                # Tailscale Service svc:web
+  annotations:
+    tailscale-cni/service-name: svc:web    # optional, defaults to svc:<name>
+spec:
+  type: LoadBalancer
+  loadBalancerClass: tailscale-cni/service
+  allocateLoadBalancerNodePorts: false
+  selector: { app: web }
+  ports:
+    - { name: http, port: 80, targetPort: 8080 }
+```
+
+Before the driver can host it:
+
+- Define the Service (`svc:web`) in the admin console or API, with ports matching the Kubernetes Service's.
+- Let the node tag host it without manual approval:
+  ```json
+  "autoApprovers": { "services": { "svc:web": ["tag:tailscale-cni-dev"] } }
+  ```
+
+Once a node is approved, `status.loadBalancer.ingress` gets the hostname
+(`web.<tailnet>.ts.net`). No IP is published, because kube-proxy would then
+capture VIP traffic on every node.
+
+### Tailnet-only ports
+
+The pod ports behind a Tailscale Service only accept traffic that came through
+the Service from the tailnet. When the node DNATs VIP traffic it sets a
+conntrack mark (`0x01000000`), and anything else reaching those ports is
+dropped: other pods (same node or not), the Service's own ClusterIP and
+NodePort, other Services pointing at the same port, and tailnet devices
+hitting the pod IP directly (even ones in `POD_INGRESS_ALLOW`). So a pod can
+treat "arrived on this port" as "came from a tailnet client the ACL let in",
+with the client's real tailnet IP as the source.
+
+This covers every local pod backing the Service, ready or not, so a pod is
+locked down while it's starting. There's still a brief window after a new pod
+is created, before its EndpointSlice reaches the driver. Traffic from the
+node itself (kubelet probes, hostNetwork pods) isn't filtered.
+
+Give the pod a separate port for tailnet traffic when it also serves the
+cluster. If it can't, annotate the Service with `tailscale-cni/tailnet-only:
+"false"`: its ports then follow the normal rules, and the pod must not trust
+the source IP.
+
+Separately, every node drops traffic from pods whose source isn't in that
+node's pod CIDR, so a pod can't pretend to be a tailnet client.
+
+Notes:
+
+- Only tailnet traffic arriving on `tailscale0` is DNAT'd. A pod in the cluster
+  reaches the Service over the tailnet like any other client.
+- IPv4 VIPs only for now.
+- The driver only touches Tun-mode serve config entries for Services it
+  manages, and leaves your own `tailscale serve` config alone. If a Service is
+  deleted while the driver isn't running, it stays advertised on that node;
+  remove it with `tailscale serve clear svc:<name>`.
+- `-service-lb-class` / `SERVICE_LB_CLASS` changes the class; `-service-lb-class=` turns this off.
+
 ## Tailscale prefs this driver changes
 
 These are saved in tailscaled's own state, so they stay set after the DaemonSet is removed.
 
 - **Advertise routes**: adds this node's pod CIDR.
+- **Advertise services** and **serve config**: adds or removes Tailscale Services as above.
 - **Accept routes** (`RouteAll`): on, so the node learns other nodes' pod CIDRs.
 - **Subnet SNAT** (`NoSNAT`): disabled, so pods see the real source IP of
   traffic from other nodes and tailnet clients. NetworkPolicy relies on this.
