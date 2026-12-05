@@ -102,6 +102,11 @@ with `tcp:443`. Each hosting node fetches and renews its own certificate, so
 keep the number of hosting nodes small (Let's Encrypt allows about five
 duplicate certificates a week).
 
+`tailscale-cni/https-paths: /pub,/api` limits the Service to those path
+prefixes (each also covers `/pub/...`). tailscaled answers anything else with
+a 404 without reaching the pod, e.g. to expose an API but not a web UI that
+has no login of its own.
+
 tailscaled proxies to the driver on the node (`-service-proxy-listen`, default
 `127.0.0.1:9180`), which looks up the caller with WhoIs and forwards to a local
 pod with these headers, replacing any the client sent:

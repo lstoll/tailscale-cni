@@ -23,6 +23,10 @@ type ServiceSpec struct {
 	// in Tun mode: tailscaled hands VIP traffic to the host's network stack
 	// for our DNAT.
 	HTTPS bool
+	// Paths limits an HTTPS Service to these path prefixes (e.g. "/pub",
+	// which also covers "/pub/..."). tailscaled answers anything else with a
+	// 404 without reaching the pod. Empty serves everything.
+	Paths []string
 }
 
 // SyncServices makes this node host exactly the Tailscale Services in want,
@@ -132,16 +136,24 @@ func serviceConfig(s ServiceSpec, suffix, proxyURL string) *ipn.ServiceConfig {
 		return &ipn.ServiceConfig{Tun: true}
 	}
 	hp := ipn.HostPort(s.Name.WithoutPrefix() + "." + suffix + ":443")
+	handlers := map[string]*ipn.HTTPHandler{}
+	if len(s.Paths) == 0 {
+		handlers["/"] = &ipn.HTTPHandler{Proxy: proxyURL}
+	}
+	for _, p := range s.Paths {
+		// tailscaled strips the mount point before proxying, so put it back
+		// in the proxy URL: /pub -> proxyURL/pub, /pub/x -> proxyURL/pub/x.
+		handlers[p] = &ipn.HTTPHandler{Proxy: proxyURL + p}
+	}
 	return &ipn.ServiceConfig{
 		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
-		Web: map[ipn.HostPort]*ipn.WebServerConfig{
-			hp: {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: proxyURL}}},
-		},
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{hp: {Handlers: handlers}},
 	}
 }
 
 // isOurs reports whether cfg has the shape of an entry serviceConfig writes:
-// Tun only, or https on 443 with a single handler proxying to proxyURL.
+// Tun only, or https on 443 with every handler proxying to proxyURL plus its
+// mount point.
 func isOurs(cfg *ipn.ServiceConfig, proxyURL string) bool {
 	if cfg == nil {
 		return false
@@ -153,9 +165,17 @@ func isOurs(cfg *ipn.ServiceConfig, proxyURL string) bool {
 		return false
 	}
 	for _, w := range cfg.Web {
-		h := w.Handlers["/"]
-		if len(w.Handlers) != 1 || h == nil || h.Proxy != proxyURL {
+		if len(w.Handlers) == 0 {
 			return false
+		}
+		for mount, h := range w.Handlers {
+			want := proxyURL + mount
+			if mount == "/" {
+				want = proxyURL
+			}
+			if h == nil || h.Proxy != want {
+				return false
+			}
 		}
 	}
 	return true

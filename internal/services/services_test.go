@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/netip"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -185,7 +186,7 @@ func TestReconcile(t *testing.T) {
 	web := lbService("default", "web", tcpPort("", 80, "8080"))
 	pending := lbService("default", "pending", tcpPort("", 80, "8080"))
 	app := lbService("default", "app", tcpPort("", 80, "8080"))
-	app.Annotations = map[string]string{AnnotationMode: ModeHTTPS}
+	app.Annotations = map[string]string{AnnotationMode: ModeHTTPS, AnnotationHTTPSPaths: "/pub/, /api"}
 	eps := []*discoveryv1.EndpointSlice{
 		slice("default", "web", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.5", node, true}),
 		slice("default", "pending", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.6", node, true}),
@@ -204,7 +205,7 @@ func TestReconcile(t *testing.T) {
 	if err := c.Reconcile(ctx, svcs, eps); err != nil {
 		t.Fatal(err)
 	}
-	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true}, {Name: "svc:pending"}, {Name: "svc:web"}}; !slices.Equal(ts.hosted, want) {
+	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true, Paths: []string{"/api", "/pub"}}, {Name: "svc:pending"}, {Name: "svc:web"}}; !reflect.DeepEqual(ts.hosted, want) {
 		t.Errorf("advertised %v, want %v", ts.hosted, want)
 	}
 	// The https Service is proxied, not DNATed.
@@ -242,7 +243,7 @@ func TestReconcile(t *testing.T) {
 	if err := c.Reconcile(ctx, svcs, eps); err != nil {
 		t.Fatal(err)
 	}
-	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true}, {Name: "svc:pending"}}; !slices.Equal(ts.hosted, want) {
+	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true, Paths: []string{"/api", "/pub"}}, {Name: "svc:pending"}}; !reflect.DeepEqual(ts.hosted, want) {
 		t.Errorf("advertised %v, want %v", ts.hosted, want)
 	}
 	if !ts.owned["svc:web"] {

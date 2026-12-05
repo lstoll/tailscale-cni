@@ -36,6 +36,9 @@ const (
 	// An https Service must have exactly one TCP port, the pods' plain HTTP
 	// port.
 	AnnotationMode = "tailscale-cni/mode"
+	// AnnotationHTTPSPaths limits an https-mode Service to a comma-separated
+	// list of path prefixes, e.g. "/pub". tailscaled 404s anything else.
+	AnnotationHTTPSPaths = "tailscale-cni/https-paths"
 
 	ModeTun   = "tun"
 	ModeHTTPS = "https"
@@ -55,6 +58,8 @@ type Hosted struct {
 	Ports   []Port // only ports with at least one local backend
 	// HTTPS is set for https mode. Ports then has exactly one TCP port.
 	HTTPS bool
+	// Paths are the path prefixes an https Service is limited to, if any.
+	Paths []string
 }
 
 // Plan is what this node should do for the cluster's Tailscale Services.
@@ -119,14 +124,14 @@ func Desired(svcs []*corev1.Service, epSlices []*discoveryv1.EndpointSlice, clas
 			continue
 		}
 		svc := claimants[0]
-		https, err := httpsMode(svc)
+		https, paths, err := httpsMode(svc)
 		if err != nil {
 			log.Printf("services: %s/%s: %v", svc.Namespace, svc.Name, err)
 			continue
 		}
 		ports := localPorts(svc, slicesFor[svc.Namespace+"/"+svc.Name], node, true)
 		if len(ports) > 0 {
-			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports, HTTPS: https})
+			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports, HTTPS: https, Paths: paths})
 		}
 	}
 	slices.SortFunc(plan.Local, func(a, b Hosted) int { return strings.Compare(string(a.Name), string(b.Name)) })
@@ -139,18 +144,34 @@ func isOurs(svc *corev1.Service, class string) bool {
 		svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass == class
 }
 
-// httpsMode reports whether svc is in https mode, and checks it can be.
-func httpsMode(svc *corev1.Service) (bool, error) {
+// httpsMode reports whether svc is in https mode and the paths it's limited
+// to, and checks it can be.
+func httpsMode(svc *corev1.Service) (bool, []string, error) {
 	switch m := svc.Annotations[AnnotationMode]; m {
 	case "", ModeTun:
-		return false, nil
+		if _, ok := svc.Annotations[AnnotationHTTPSPaths]; ok {
+			return false, nil, fmt.Errorf("%s needs %s: %s", AnnotationHTTPSPaths, AnnotationMode, ModeHTTPS)
+		}
+		return false, nil, nil
 	case ModeHTTPS:
 		if len(svc.Spec.Ports) != 1 || (svc.Spec.Ports[0].Protocol != "" && svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP) {
-			return false, fmt.Errorf("%s mode needs exactly one TCP port", m)
+			return false, nil, fmt.Errorf("%s mode needs exactly one TCP port", m)
 		}
-		return true, nil
+		var paths []string
+		for _, p := range strings.Split(svc.Annotations[AnnotationHTTPSPaths], ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !strings.HasPrefix(p, "/") || p == "/" {
+				return false, nil, fmt.Errorf("%s: %q must be a path prefix like /pub", AnnotationHTTPSPaths, p)
+			}
+			paths = append(paths, strings.TrimSuffix(p, "/"))
+		}
+		slices.Sort(paths)
+		return true, slices.Compact(paths), nil
 	default:
-		return false, fmt.Errorf("unknown %s %q", AnnotationMode, m)
+		return false, nil, fmt.Errorf("unknown %s %q", AnnotationMode, m)
 	}
 }
 

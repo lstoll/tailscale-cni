@@ -133,7 +133,7 @@ func (c *Controller) Reconcile(ctx context.Context, svcs []*corev1.Service, eps 
 	}
 	want := make([]tailscale.ServiceSpec, 0, len(local))
 	for _, h := range local {
-		want = append(want, tailscale.ServiceSpec{Name: h.Name, HTTPS: h.HTTPS})
+		want = append(want, tailscale.ServiceSpec{Name: h.Name, HTTPS: h.HTTPS, Paths: h.Paths})
 	}
 	if err := c.ts.SyncServices(ctx, want, c.owned, c.proxyURL); err != nil {
 		return err
