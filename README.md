@@ -102,28 +102,71 @@ with `tcp:443`. Each hosting node fetches and renews its own certificate, so
 keep the number of hosting nodes small (Let's Encrypt allows about five
 duplicate certificates a week).
 
+tailscaled proxies to the driver on the node (`-service-proxy-listen`, default
+`127.0.0.1:9180`), which looks up the caller with WhoIs, resolves them to a
+person, and forwards to a local pod.
+
+#### Who's calling
+
+A caller is one of:
+
+- a device owned by a user: the person is their Tailscale login;
+- a relayed device: a node tagged `tag:relay-device` that the network relay
+  runs for one device, named `rd-<relay user ID>-<device ID>`. The person is
+  whoever lists that relay user ID in the users file, if anyone;
+- any other tagged node: no person.
+
+The users file maps relay user IDs to people and gives them names and groups.
+Point `-users-configmap` / `USERS_CONFIGMAP` at a ConfigMap (`namespace/name`)
+with a `users.yaml` key; changes apply live:
+
+```yaml
+users:
+  alice@example.com:                   # Tailscale login
+    name: Alice
+    relayUsers: ["01965028-e3d9-…"]    # relay user IDs that are Alice
+    groups: [owner]
+```
+
+#### Who gets in
+
+`tailscale-cni/allow` limits a Service to callers matching a comma-separated
+list of selectors; everyone else gets a 403 from the proxy:
+
+- `user:<login>`: that person, on a device they own or a relayed one
+- `group:<name>`: anyone in that group in the users file
+- `relay-user:<id>`: relayed devices with that relay user ID, listed or not
+- `tag:<name>`: a tagged node with that tag
+
+This is on top of the ACL grant, which decides who can connect at all. An app
+with no login of its own can rely on it alone. If the users ConfigMap is
+deleted, nobody resolves through it, so group selectors match no one.
+
 `tailscale-cni/https-paths: /pub,/api` limits the Service to those path
 prefixes (each also covers `/pub/...`). tailscaled answers anything else with
-a 404 without reaching the pod, e.g. to expose an API but not a web UI that
-has no login of its own.
+a 404 without reaching the pod.
 
-tailscaled proxies to the driver on the node (`-service-proxy-listen`, default
-`127.0.0.1:9180`), which looks up the caller with WhoIs and forwards to a local
-pod with these headers, replacing any the client sent:
+#### What the pod sees
+
+These headers are set on every request, replacing any the client sent:
 
 | Header | |
 |---|---|
-| `X-Tailnet-Kind` | `user` (a user's device), `relayed` (a device behind the network relay), or `tagged` |
+| `X-Tailnet-User` | the person's login, if there is one |
+| `X-Tailnet-Name`, `X-Tailnet-Groups` | their name and comma-separated groups |
+| `Tailscale-User-Login`, `Tailscale-User-Name` | the same person, under Tailscale's names, so apps that understand those work for relayed devices too |
+| `X-Tailnet-Kind` | `user`, `relayed` or `tagged` |
 | `X-Tailnet-Node` | the caller's MagicDNS name |
-| `X-Tailnet-User` | the owning user's login (`user` only) |
-| `X-Tailnet-Tags` | comma-separated tags (`relayed` and `tagged`) |
-| `X-Tailnet-Relay-User`, `X-Tailnet-Relay-Device` | the relayed device's owner and device ID, from the hostname `rd-<user>-<device>` of a node tagged `tag:relay-device` |
+| `X-Tailnet-Tags` | its tags, comma separated |
+| `X-Tailnet-Relay-User`, `X-Tailnet-Relay-Device` | a relayed device's relay user ID and device ID |
 
-tailscaled also sends `X-Forwarded-For` (the caller's tailnet IP),
-`X-Forwarded-Proto: https`, and its own `Tailscale-User-*` headers. The pod
-sees the node as the client, and its port is tailnet-only (below), so these
-headers can be trusted: only the node can reach it. Decide who may connect at
-all with the Tailscale Service's ACL grant.
+`tailscale-cni/user-header: Remote-User` also puts the person's login in that
+header, for apps that read the user from a header of their choosing.
+
+tailscaled also sends `X-Forwarded-For` (the caller's tailnet IP) and
+`X-Forwarded-Proto: https`. The pod sees the node as the client, and its port
+is tailnet-only (below), so these headers can be trusted: only the node can
+reach it.
 
 ### Tailnet-only ports
 

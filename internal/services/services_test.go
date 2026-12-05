@@ -3,13 +3,13 @@ package services
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/lstoll/tailscale-cni/internal/firewall"
+	"github.com/lstoll/tailscale-cni/internal/svcproxy"
 	"github.com/lstoll/tailscale-cni/internal/tailscale"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -155,9 +155,9 @@ func (f *fakeTS) SyncServices(_ context.Context, want []tailscale.ServiceSpec, o
 	return nil
 }
 
-type fakeProxy struct{ routes map[string][]netip.AddrPort }
+type fakeProxy struct{ routes map[string]svcproxy.Route }
 
-func (f *fakeProxy) SetRoutes(r map[string][]netip.AddrPort) { f.routes = r }
+func (f *fakeProxy) SetRoutes(r map[string]svcproxy.Route) { f.routes = r }
 
 type fakeFW struct {
 	svcs []firewall.ServiceDNAT
@@ -186,7 +186,7 @@ func TestReconcile(t *testing.T) {
 	web := lbService("default", "web", tcpPort("", 80, "8080"))
 	pending := lbService("default", "pending", tcpPort("", 80, "8080"))
 	app := lbService("default", "app", tcpPort("", 80, "8080"))
-	app.Annotations = map[string]string{AnnotationMode: ModeHTTPS, AnnotationHTTPSPaths: "/pub/, /api"}
+	app.Annotations = map[string]string{AnnotationMode: ModeHTTPS, AnnotationHTTPSPaths: "/pub/, /api", AnnotationAllow: "user:alice@example.com, relay-user:u1"}
 	eps := []*discoveryv1.EndpointSlice{
 		slice("default", "web", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.5", node, true}),
 		slice("default", "pending", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.6", node, true}),
@@ -209,7 +209,10 @@ func TestReconcile(t *testing.T) {
 		t.Errorf("advertised %v, want %v", ts.hosted, want)
 	}
 	// The https Service is proxied, not DNATed.
-	if want := map[string][]netip.AddrPort{"app.tail1234.ts.net": {netip.MustParseAddrPort("10.42.1.7:8080")}}; !maps.EqualFunc(px.routes, want, slices.Equal) {
+	if want := map[string]svcproxy.Route{"app.tail1234.ts.net": {
+		Backends: []netip.AddrPort{netip.MustParseAddrPort("10.42.1.7:8080")},
+		Allow:    []string{"user:alice@example.com", "relay-user:u1"},
+	}}; !reflect.DeepEqual(px.routes, want) {
 		t.Errorf("proxy routes = %v, want %v", px.routes, want)
 	}
 	// Only the approved Service gets DNAT, and only its IPv4 VIP.
@@ -251,5 +254,21 @@ func TestReconcile(t *testing.T) {
 	}
 	if len(fw.svcs) != 0 {
 		t.Errorf("firewall still has %+v", fw.svcs)
+	}
+}
+
+func TestUserHeaderOf(t *testing.T) {
+	for h, want := range map[string]string{"remote-user": "Remote-User", " X-Email ": "X-Email", "X-Tailnet-User": "", "Tailscale-User-Login": "", "Host": "", "X-Forwarded-For": "", "a b": "", "": ""} {
+		svc := lbService("default", "web", tcpPort("", 80, "8080"))
+		svc.Annotations = map[string]string{AnnotationUserHeader: h}
+		got, err := userHeaderOf(svc, true)
+		if got != want || (want == "") != (err != nil) {
+			t.Errorf("%q: got %q, %v; want %q", h, got, err, want)
+		}
+	}
+	svc := lbService("default", "web", tcpPort("", 80, "8080"))
+	svc.Annotations = map[string]string{AnnotationUserHeader: "Remote-User"}
+	if _, err := userHeaderOf(svc, false); err == nil {
+		t.Error("user-header allowed in tun mode")
 	}
 }

@@ -10,11 +10,13 @@ package services
 import (
 	"fmt"
 	"log"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/lstoll/tailscale-cni/internal/firewall"
+	"github.com/lstoll/tailscale-cni/internal/svcproxy"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"tailscale.com/tailcfg"
@@ -39,6 +41,15 @@ const (
 	// AnnotationHTTPSPaths limits an https-mode Service to a comma-separated
 	// list of path prefixes, e.g. "/pub". tailscaled 404s anything else.
 	AnnotationHTTPSPaths = "tailscale-cni/https-paths"
+	// AnnotationAllow limits an https-mode Service to callers matching a
+	// comma-separated list of selectors: user:<login>, relay-user:<id>,
+	// tag:<name>. Others get a 403 from the driver's proxy. Unset allows
+	// everyone the ACL lets connect.
+	AnnotationAllow = "tailscale-cni/allow"
+	// AnnotationUserHeader names another header to put the caller's login
+	// in for an https-mode Service, e.g. Remote-User, for apps that take the
+	// user from a header of their choosing. The client's copy is removed.
+	AnnotationUserHeader = "tailscale-cni/user-header"
 
 	ModeTun   = "tun"
 	ModeHTTPS = "https"
@@ -60,6 +71,10 @@ type Hosted struct {
 	HTTPS bool
 	// Paths are the path prefixes an https Service is limited to, if any.
 	Paths []string
+	// Allow are the caller selectors an https Service is limited to, if any.
+	Allow []string
+	// UserHeader is an extra header for the caller's login, if any.
+	UserHeader string
 }
 
 // Plan is what this node should do for the cluster's Tailscale Services.
@@ -124,14 +139,19 @@ func Desired(svcs []*corev1.Service, epSlices []*discoveryv1.EndpointSlice, clas
 			continue
 		}
 		svc := claimants[0]
-		https, paths, err := httpsMode(svc)
+		https, paths, allow, err := httpsMode(svc)
+		if err != nil {
+			log.Printf("services: %s/%s: %v", svc.Namespace, svc.Name, err)
+			continue
+		}
+		userHeader, err := userHeaderOf(svc, https)
 		if err != nil {
 			log.Printf("services: %s/%s: %v", svc.Namespace, svc.Name, err)
 			continue
 		}
 		ports := localPorts(svc, slicesFor[svc.Namespace+"/"+svc.Name], node, true)
 		if len(ports) > 0 {
-			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports, HTTPS: https, Paths: paths})
+			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports, HTTPS: https, Paths: paths, Allow: allow, UserHeader: userHeader})
 		}
 	}
 	slices.SortFunc(plan.Local, func(a, b Hosted) int { return strings.Compare(string(a.Name), string(b.Name)) })
@@ -144,35 +164,75 @@ func isOurs(svc *corev1.Service, class string) bool {
 		svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass == class
 }
 
-// httpsMode reports whether svc is in https mode and the paths it's limited
-// to, and checks it can be.
-func httpsMode(svc *corev1.Service) (bool, []string, error) {
+// httpsMode reports whether svc is in https mode, and the paths and callers
+// it's limited to, and checks it can be.
+func httpsMode(svc *corev1.Service) (https bool, paths, allow []string, err error) {
 	switch m := svc.Annotations[AnnotationMode]; m {
 	case "", ModeTun:
-		if _, ok := svc.Annotations[AnnotationHTTPSPaths]; ok {
-			return false, nil, fmt.Errorf("%s needs %s: %s", AnnotationHTTPSPaths, AnnotationMode, ModeHTTPS)
+		for _, a := range []string{AnnotationHTTPSPaths, AnnotationAllow} {
+			if _, ok := svc.Annotations[a]; ok {
+				return false, nil, nil, fmt.Errorf("%s needs %s: %s", a, AnnotationMode, ModeHTTPS)
+			}
 		}
-		return false, nil, nil
+		return false, nil, nil, nil
 	case ModeHTTPS:
 		if len(svc.Spec.Ports) != 1 || (svc.Spec.Ports[0].Protocol != "" && svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP) {
-			return false, nil, fmt.Errorf("%s mode needs exactly one TCP port", m)
+			return false, nil, nil, fmt.Errorf("%s mode needs exactly one TCP port", m)
 		}
-		var paths []string
+		for _, a := range strings.Split(svc.Annotations[AnnotationAllow], ",") {
+			if a = strings.TrimSpace(a); a == "" {
+				continue
+			}
+			if err := svcproxy.ParseSelector(a); err != nil {
+				return false, nil, nil, fmt.Errorf("%s: %w", AnnotationAllow, err)
+			}
+			allow = append(allow, a)
+		}
+		if _, ok := svc.Annotations[AnnotationAllow]; ok && len(allow) == 0 {
+			// An empty allow would mean "everyone"; refuse rather than
+			// silently open up a Service someone meant to lock down.
+			return false, nil, nil, fmt.Errorf("%s is set but empty", AnnotationAllow)
+		}
 		for _, p := range strings.Split(svc.Annotations[AnnotationHTTPSPaths], ",") {
 			p = strings.TrimSpace(p)
 			if p == "" {
 				continue
 			}
 			if !strings.HasPrefix(p, "/") || p == "/" {
-				return false, nil, fmt.Errorf("%s: %q must be a path prefix like /pub", AnnotationHTTPSPaths, p)
+				return false, nil, nil, fmt.Errorf("%s: %q must be a path prefix like /pub", AnnotationHTTPSPaths, p)
 			}
 			paths = append(paths, strings.TrimSuffix(p, "/"))
 		}
 		slices.Sort(paths)
-		return true, slices.Compact(paths), nil
+		return true, slices.Compact(paths), allow, nil
 	default:
-		return false, nil, fmt.Errorf("unknown %s %q", AnnotationMode, m)
+		return false, nil, nil, fmt.Errorf("unknown %s %q", AnnotationMode, m)
 	}
+}
+
+// userHeaderOf returns the Service's extra user header, checking it's a
+// plain header name that doesn't clash with ones the proxy or tailscaled set.
+func userHeaderOf(svc *corev1.Service, https bool) (string, error) {
+	h, ok := svc.Annotations[AnnotationUserHeader]
+	if !ok {
+		return "", nil
+	}
+	if !https {
+		return "", fmt.Errorf("%s needs %s: %s", AnnotationUserHeader, AnnotationMode, ModeHTTPS)
+	}
+	h = http.CanonicalHeaderKey(strings.TrimSpace(h))
+	valid := h != ""
+	for _, c := range h {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+			valid = false
+		}
+	}
+	reserved := strings.HasPrefix(h, svcproxy.HeaderPrefix) || strings.HasPrefix(h, "Tailscale-") || strings.HasPrefix(h, "X-Forwarded-") ||
+		slices.Contains([]string{"Host", "Authorization", "Cookie", "Connection", "Content-Length", "Content-Type", "Transfer-Encoding", "Forwarded"}, h)
+	if !valid || reserved {
+		return "", fmt.Errorf("%s: %q isn't a header the proxy can set", AnnotationUserHeader, h)
+	}
+	return h, nil
 }
 
 // ServiceName returns the Tailscale Service name for svc.

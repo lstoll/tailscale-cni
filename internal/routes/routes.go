@@ -14,9 +14,9 @@ import (
 // Manager adds and removes routes so traffic to other nodes' pod CIDRs goes
 // via the Tailscale IP of that node.
 type Manager struct {
-	mu              sync.Mutex
-	routes          map[string]string // cidr -> viaIP (routes we've added)
-	tailscaleIface  string            // interface name for LinkIndex (e.g. tailscale0)
+	mu             sync.Mutex
+	routes         map[string]string // cidr -> viaIP (routes we've added)
+	tailscaleIface string            // interface name for LinkIndex (e.g. tailscale0)
 }
 
 // NewManager returns a route manager. tailscaleIface is the Tailscale interface

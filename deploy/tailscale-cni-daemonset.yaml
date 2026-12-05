@@ -129,3 +129,30 @@ subjects:
     name: tailscale-cni
     namespace: kube-system
 ---
+# Optional: the users ConfigMap for https-mode Tailscale Services
+# (-users-configmap=kube-system/tailscale-cni-users).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tailscale-cni-users
+  namespace: kube-system
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["tailscale-cni-users"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailscale-cni-users
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tailscale-cni-users
+subjects:
+  - kind: ServiceAccount
+    name: tailscale-cni
+    namespace: kube-system
+---

@@ -49,6 +49,7 @@ func main() {
 	ingressAllow := flag.String("pod-ingress-allow", defaultEnv("POD_INGRESS_ALLOW", ""), "Comma-separated IPv4 CIDRs allowed to reach pods directly when -pod-ingress-isolation is on (e.g. an admin's tailnet IP)")
 	serviceClass := flag.String("service-lb-class", defaultEnv("SERVICE_LB_CLASS", services.DefaultLoadBalancerClass), "Host Tailscale Services for LoadBalancer Services with this loadBalancerClass. Empty disables")
 	serviceProxyListen := flag.String("service-proxy-listen", defaultEnv("SERVICE_PROXY_LISTEN", "127.0.0.1:9180"), "Host address for the proxy tailscaled sends https-mode Tailscale Service requests to. Keep it on loopback: requests are trusted to come from tailscaled")
+	usersConfigMap := flag.String("users-configmap", defaultEnv("USERS_CONFIGMAP", ""), "namespace/name of a ConfigMap whose users.yaml maps tailnet and relayed callers to people for https-mode Services (see README). Empty: no users")
 	resyncPeriod := flag.Duration("resync-period", 30*time.Minute, "How often to full resync node cache (informer resync)")
 	flag.Parse()
 
@@ -144,6 +145,13 @@ func main() {
 			log.Fatalf("kube client: %v", err)
 		}
 		proxy := svcproxy.New(tsClient)
+		if *usersConfigMap != "" {
+			ns, name, ok := strings.Cut(*usersConfigMap, "/")
+			if !ok || ns == "" || name == "" {
+				log.Fatalf("-users-configmap %q: want namespace/name", *usersConfigMap)
+			}
+			go services.WatchUsers(ctx, kube, ns, name, *resyncPeriod, proxy.SetUsers)
+		}
 		ln, err := net.Listen("tcp", *serviceProxyListen)
 		if err != nil {
 			log.Fatalf("service proxy: %v", err)

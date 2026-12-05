@@ -29,10 +29,10 @@ type OtherRoutesReconciler func(ctx context.Context, store cache.Store) error
 // CIDR changes. It caches the last applied pod CIDR so we only act on real changes.
 // If OtherRoutesReconciler is set, it is also run on any node add/update/delete.
 type Controller struct {
-	clientset   kubernetes.Interface
-	nodeName    string
+	clientset    kubernetes.Interface
+	nodeName     string
 	resyncPeriod time.Duration
-	store       cache.Store // set in Run() so reconcile can list nodes
+	store        cache.Store // set in Run() so reconcile can list nodes
 
 	reconcile            Reconciler
 	otherRoutesReconcile OtherRoutesReconciler

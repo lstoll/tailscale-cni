@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/lstoll/tailscale-cni/internal/firewall"
+	"github.com/lstoll/tailscale-cni/internal/svcproxy"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -29,7 +30,7 @@ type Tailscale interface {
 
 // Proxy is the host-side HTTP proxy https-mode Services are served through.
 type Proxy interface {
-	SetRoutes(routes map[string][]netip.AddrPort)
+	SetRoutes(routes map[string]svcproxy.Route)
 }
 
 // Firewall installs the VIP -> pod DNAT.
@@ -148,10 +149,10 @@ func (c *Controller) Reconcile(ctx context.Context, svcs []*corev1.Service, eps 
 
 	var dnat []firewall.ServiceDNAT
 	var ready []Hosted
-	routes := make(map[string][]netip.AddrPort)
+	routes := make(map[string]svcproxy.Route)
 	for _, h := range local {
 		if h.HTTPS && suffix != "" {
-			routes[h.Name.WithoutPrefix()+"."+suffix] = h.Ports[0].Backends
+			routes[h.Name.WithoutPrefix()+"."+suffix] = svcproxy.Route{Backends: h.Ports[0].Backends, Allow: h.Allow, UserHeader: h.UserHeader}
 		}
 		var v4 []netip.Addr
 		for _, ip := range vips[h.Name] {
