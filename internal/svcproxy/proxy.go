@@ -188,7 +188,7 @@ func parseRelayHostname(hn string) (user, device string, ok bool) {
 	}
 	user, device = rest[:i], rest[i+1:]
 	for _, c := range device {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return "", "", false
 		}
 	}

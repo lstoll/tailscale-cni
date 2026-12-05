@@ -26,7 +26,7 @@ func TestProxy(t *testing.T) {
 	var got *http.Request
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r
-		io.WriteString(w, "ok")
+		_, _ = io.WriteString(w, "ok")
 	}))
 	defer backend.Close()
 	be := netip.MustParseAddrPort(backend.Listener.Addr().String())
@@ -75,7 +75,7 @@ func TestProxy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return resp.StatusCode
 	}
 
