@@ -98,7 +98,8 @@ Annotate the Service with `tailscale-cni/mode: https` to have tailscaled
 terminate TLS on 443 with a Let's Encrypt certificate for
 `<name>.<tailnet>.ts.net`, and proxy plain HTTP to the pods. The Service must
 have exactly one TCP port, the pods' HTTP port; define the Tailscale Service
-with `tcp:443`. Each hosting node fetches and renews its own certificate, so
+with `tcp:443` and `tcp:80`, and grant both. Port 80 redirects to https, so
+typing the bare name in a browser works. Each hosting node fetches and renews its own certificate, so
 keep the number of hosting nodes small (Let's Encrypt allows about five
 duplicate certificates a week).
 

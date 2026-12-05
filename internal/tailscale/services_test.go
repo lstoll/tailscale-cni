@@ -17,16 +17,31 @@ func TestServiceConfig(t *testing.T) {
 	if len(h) != 2 || h["/pub"].Proxy != px+"/pub" || h["/api"].Proxy != px+"/api" {
 		t.Errorf("paths: handlers %+v", h)
 	}
-	if !some.TCP[443].HTTPS {
-		t.Error("443 not HTTPS")
+	if !some.TCP[443].HTTPS || !some.TCP[80].HTTP {
+		t.Errorf("ports %+v", some.TCP)
 	}
+	if h := some.Web["web.tail1234.ts.net:80"].Handlers; len(h) != 1 || h["/"].Redirect != "301:https://${HOST}${REQUEST_URI}" {
+		t.Errorf("port 80: handlers %+v", h)
+	}
+	// An entry from before the port 80 redirect is still ours to replace.
+	old := serviceConfig(ServiceSpec{Name: "svc:web", HTTPS: true}, "tail1234.ts.net", px)
+	delete(old.TCP, 80)
+	delete(old.Web, "web.tail1234.ts.net:80")
 
 	for name, tc := range map[string]struct {
 		cfg  *ipn.ServiceConfig
 		ours bool
 	}{
-		"tun":       {serviceConfig(ServiceSpec{Name: "svc:web"}, "", px), true},
-		"https":     {all, true},
+		"tun":    {serviceConfig(ServiceSpec{Name: "svc:web"}, "", px), true},
+		"https":  {all, true},
+		"pre-80": {old, true},
+		"80 proxied": {&ipn.ServiceConfig{
+			TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}, 80: {HTTP: true}},
+			Web: map[ipn.HostPort]*ipn.WebServerConfig{
+				"web.tail1234.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: px}}},
+				"web.tail1234.ts.net:80":  {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:3000"}}},
+			},
+		}, false},
 		"paths":     {some, true},
 		"other url": {serviceConfig(ServiceSpec{Name: "svc:web", HTTPS: true}, "tail1234.ts.net", "http://127.0.0.1:3000"), false},
 		"hand-made": {&ipn.ServiceConfig{

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
@@ -130,12 +131,16 @@ func (c *Client) SyncServices(ctx context.Context, want []ServiceSpec, owned map
 	return nil
 }
 
+// httpsRedirect is the port 80 handler for HTTPS Services, so a browser that
+// tries http:// first lands on https://.
+const httpsRedirect = "301:https://${HOST}${REQUEST_URI}"
+
 // serviceConfig is the serve config entry for s.
 func serviceConfig(s ServiceSpec, suffix, proxyURL string) *ipn.ServiceConfig {
 	if !s.HTTPS {
 		return &ipn.ServiceConfig{Tun: true}
 	}
-	hp := ipn.HostPort(s.Name.WithoutPrefix() + "." + suffix + ":443")
+	host := s.Name.WithoutPrefix() + "." + suffix
 	handlers := map[string]*ipn.HTTPHandler{}
 	if len(s.Paths) == 0 {
 		handlers["/"] = &ipn.HTTPHandler{Proxy: proxyURL}
@@ -146,14 +151,18 @@ func serviceConfig(s ServiceSpec, suffix, proxyURL string) *ipn.ServiceConfig {
 		handlers[p] = &ipn.HTTPHandler{Proxy: proxyURL + p}
 	}
 	return &ipn.ServiceConfig{
-		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
-		Web: map[ipn.HostPort]*ipn.WebServerConfig{hp: {Handlers: handlers}},
+		TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}, 80: {HTTP: true}},
+		Web: map[ipn.HostPort]*ipn.WebServerConfig{
+			ipn.HostPort(host + ":443"): {Handlers: handlers},
+			ipn.HostPort(host + ":80"):  {Handlers: map[string]*ipn.HTTPHandler{"/": {Redirect: httpsRedirect}}},
+		},
 	}
 }
 
-// isOurs reports whether cfg has the shape of an entry serviceConfig writes:
-// Tun only, or https on 443 with every handler proxying to proxyURL plus its
-// mount point.
+// isOurs reports whether cfg has the shape of an entry serviceConfig writes,
+// now or in an earlier version: Tun only, or https on 443 with every handler
+// proxying to proxyURL plus its mount point, optionally with port 80
+// redirecting to https.
 func isOurs(cfg *ipn.ServiceConfig, proxyURL string) bool {
 	if cfg == nil {
 		return false
@@ -161,12 +170,24 @@ func isOurs(cfg *ipn.ServiceConfig, proxyURL string) bool {
 	if cfg.Tun {
 		return len(cfg.TCP) == 0 && len(cfg.Web) == 0
 	}
-	if len(cfg.TCP) != 1 || cfg.TCP[443] == nil || !cfg.TCP[443].HTTPS || len(cfg.Web) != 1 {
+	if cfg.TCP[443] == nil || !cfg.TCP[443].HTTPS || len(cfg.Web) == 0 {
 		return false
 	}
-	for _, w := range cfg.Web {
+	for port, h := range cfg.TCP {
+		if port != 443 && (port != 80 || h == nil || !h.HTTP || h.HTTPS || h.TCPForward != "") {
+			return false
+		}
+	}
+	for hp, w := range cfg.Web {
 		if len(w.Handlers) == 0 {
 			return false
+		}
+		if strings.HasSuffix(string(hp), ":80") {
+			h := w.Handlers["/"]
+			if len(w.Handlers) != 1 || h == nil || h.Redirect != httpsRedirect {
+				return false
+			}
+			continue
 		}
 		for mount, h := range w.Handlers {
 			want := proxyURL + mount
