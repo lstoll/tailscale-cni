@@ -92,6 +92,34 @@ Once a node is approved, `status.loadBalancer.ingress` gets the hostname
 (`web.<tailnet>.ts.net`). No IP is published, because kube-proxy would then
 capture VIP traffic on every node.
 
+### HTTPS mode
+
+Annotate the Service with `tailscale-cni/mode: https` to have tailscaled
+terminate TLS on 443 with a Let's Encrypt certificate for
+`<name>.<tailnet>.ts.net`, and proxy plain HTTP to the pods. The Service must
+have exactly one TCP port, the pods' HTTP port; define the Tailscale Service
+with `tcp:443`. Each hosting node fetches and renews its own certificate, so
+keep the number of hosting nodes small (Let's Encrypt allows about five
+duplicate certificates a week).
+
+tailscaled proxies to the driver on the node (`-service-proxy-listen`, default
+`127.0.0.1:9180`), which looks up the caller with WhoIs and forwards to a local
+pod with these headers, replacing any the client sent:
+
+| Header | |
+|---|---|
+| `X-Tailnet-Kind` | `user` (a user's device), `relayed` (a device behind the network relay), or `tagged` |
+| `X-Tailnet-Node` | the caller's MagicDNS name |
+| `X-Tailnet-User` | the owning user's login (`user` only) |
+| `X-Tailnet-Tags` | comma-separated tags (`relayed` and `tagged`) |
+| `X-Tailnet-Relay-User`, `X-Tailnet-Relay-Device` | the relayed device's owner and device ID, from the hostname `rd-<user>-<device>` of a node tagged `tag:relay-device` |
+
+tailscaled also sends `X-Forwarded-For` (the caller's tailnet IP),
+`X-Forwarded-Proto: https`, and its own `Tailscale-User-*` headers. The pod
+sees the node as the client, and its port is tailnet-only (below), so these
+headers can be trusted: only the node can reach it. Decide who may connect at
+all with the Tailscale Service's ACL grant.
+
 ### Tailnet-only ports
 
 The pod ports behind a Tailscale Service only accept traffic that came through
@@ -101,7 +129,8 @@ dropped: other pods (same node or not), the Service's own ClusterIP and
 NodePort, other Services pointing at the same port, and tailnet devices
 hitting the pod IP directly (even ones in `POD_INGRESS_ALLOW`). So a pod can
 treat "arrived on this port" as "came from a tailnet client the ACL let in",
-with the client's real tailnet IP as the source.
+with the client's real tailnet IP as the source. In HTTPS mode the traffic
+comes from the node instead, which is allowed (see below).
 
 This covers every local pod backing the Service, ready or not, so a pod is
 locked down while it's starting. There's still a brief window after a new pod
@@ -125,8 +154,8 @@ Notes:
   MagicDNS still returns the AAAA record. Clients that try every address (curl,
   Go's `net.Dial`, Happy Eyeballs) fall back to IPv4 within milliseconds, but a
   client that dials only one address must use IPv4 (e.g. Go's `tcp4`).
-- The driver only touches Tun-mode serve config entries for Services it
-  manages, and leaves your own `tailscale serve` config alone. If a Service is
+- The driver only touches serve config entries it wrote (Tun mode, or HTTPS
+  proxying to its own listener) for Services it manages, and leaves your own `tailscale serve` config alone. If a Service is
   deleted while the driver isn't running, it stays advertised on that node;
   remove it with `tailscale serve clear svc:<name>`.
 - `-service-lb-class` / `SERVICE_LB_CLASS` changes the class; `-service-lb-class=` turns this off.

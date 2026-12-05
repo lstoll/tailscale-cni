@@ -29,6 +29,16 @@ const (
 	// reachable from the cluster too. By default they only accept traffic
 	// that came through the Tailscale Service.
 	AnnotationTailnetOnly = "tailscale-cni/tailnet-only"
+	// AnnotationMode picks how the Service is served. "tun" (the default)
+	// DNATs the VIP's ports to the pods. "https" has tailscaled terminate TLS
+	// on 443 with a certificate for the Service's MagicDNS name and proxy
+	// HTTP to the pods via the driver, which adds caller identity headers.
+	// An https Service must have exactly one TCP port, the pods' plain HTTP
+	// port.
+	AnnotationMode = "tailscale-cni/mode"
+
+	ModeTun   = "tun"
+	ModeHTTPS = "https"
 )
 
 // Port is one Service port and the local pods serving it.
@@ -43,6 +53,8 @@ type Hosted struct {
 	Service *corev1.Service
 	Name    tailcfg.ServiceName
 	Ports   []Port // only ports with at least one local backend
+	// HTTPS is set for https mode. Ports then has exactly one TCP port.
+	HTTPS bool
 }
 
 // Plan is what this node should do for the cluster's Tailscale Services.
@@ -107,9 +119,14 @@ func Desired(svcs []*corev1.Service, epSlices []*discoveryv1.EndpointSlice, clas
 			continue
 		}
 		svc := claimants[0]
+		https, err := httpsMode(svc)
+		if err != nil {
+			log.Printf("services: %s/%s: %v", svc.Namespace, svc.Name, err)
+			continue
+		}
 		ports := localPorts(svc, slicesFor[svc.Namespace+"/"+svc.Name], node, true)
 		if len(ports) > 0 {
-			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports})
+			plan.Local = append(plan.Local, Hosted{Service: svc, Name: name, Ports: ports, HTTPS: https})
 		}
 	}
 	slices.SortFunc(plan.Local, func(a, b Hosted) int { return strings.Compare(string(a.Name), string(b.Name)) })
@@ -120,6 +137,21 @@ func Desired(svcs []*corev1.Service, epSlices []*discoveryv1.EndpointSlice, clas
 func isOurs(svc *corev1.Service, class string) bool {
 	return svc.Spec.Type == corev1.ServiceTypeLoadBalancer &&
 		svc.Spec.LoadBalancerClass != nil && *svc.Spec.LoadBalancerClass == class
+}
+
+// httpsMode reports whether svc is in https mode, and checks it can be.
+func httpsMode(svc *corev1.Service) (bool, error) {
+	switch m := svc.Annotations[AnnotationMode]; m {
+	case "", ModeTun:
+		return false, nil
+	case ModeHTTPS:
+		if len(svc.Spec.Ports) != 1 || (svc.Spec.Ports[0].Protocol != "" && svc.Spec.Ports[0].Protocol != corev1.ProtocolTCP) {
+			return false, fmt.Errorf("%s mode needs exactly one TCP port", m)
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("unknown %s %q", AnnotationMode, m)
+	}
 }
 
 // ServiceName returns the Tailscale Service name for svc.

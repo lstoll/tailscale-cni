@@ -6,9 +6,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"github.com/lstoll/tailscale-cni/internal/firewall"
 	"github.com/lstoll/tailscale-cni/internal/routes"
 	"github.com/lstoll/tailscale-cni/internal/services"
+	"github.com/lstoll/tailscale-cni/internal/svcproxy"
 	"github.com/lstoll/tailscale-cni/internal/tailscale"
 	"tailscale.com/types/preftype"
 
@@ -44,6 +48,7 @@ func main() {
 	ingressIsolation := flag.Bool("pod-ingress-isolation", defaultEnv("POD_INGRESS_ISOLATION", "true") == "true", "Drop traffic into pods unless it's from another pod, another cluster node, a reply, a Service/hostPort, or -pod-ingress-allow")
 	ingressAllow := flag.String("pod-ingress-allow", defaultEnv("POD_INGRESS_ALLOW", ""), "Comma-separated IPv4 CIDRs allowed to reach pods directly when -pod-ingress-isolation is on (e.g. an admin's tailnet IP)")
 	serviceClass := flag.String("service-lb-class", defaultEnv("SERVICE_LB_CLASS", services.DefaultLoadBalancerClass), "Host Tailscale Services for LoadBalancer Services with this loadBalancerClass. Empty disables")
+	serviceProxyListen := flag.String("service-proxy-listen", defaultEnv("SERVICE_PROXY_LISTEN", "127.0.0.1:9180"), "Host address for the proxy tailscaled sends https-mode Tailscale Service requests to. Keep it on loopback: requests are trusted to come from tailscaled")
 	resyncPeriod := flag.Duration("resync-period", 30*time.Minute, "How often to full resync node cache (informer resync)")
 	flag.Parse()
 
@@ -138,7 +143,22 @@ func main() {
 		if err != nil {
 			log.Fatalf("kube client: %v", err)
 		}
-		svcCtrl := services.New(kube, tsClient, fw, *serviceClass, *nodeName)
+		proxy := svcproxy.New(tsClient)
+		ln, err := net.Listen("tcp", *serviceProxyListen)
+		if err != nil {
+			log.Fatalf("service proxy: %v", err)
+		}
+		srv := &http.Server{Handler: proxy, ReadHeaderTimeout: 30 * time.Second}
+		go func() {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("service proxy: %v", err)
+			}
+		}()
+		go func() {
+			<-ctx.Done()
+			_ = srv.Close()
+		}()
+		svcCtrl := services.New(kube, tsClient, fw, proxy, "http://"+ln.Addr().String(), *serviceClass, *nodeName)
 		go svcCtrl.Run(ctx, *resyncPeriod)
 	}
 

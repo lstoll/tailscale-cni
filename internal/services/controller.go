@@ -24,7 +24,12 @@ import (
 // Tailscale is the tailscaled side of hosting Services.
 type Tailscale interface {
 	Status(ctx context.Context) (*ipnstate.Status, error)
-	SyncServices(ctx context.Context, want []tailcfg.ServiceName, owned map[tailcfg.ServiceName]bool) error
+	SyncServices(ctx context.Context, want []tailscale.ServiceSpec, owned map[tailcfg.ServiceName]bool, proxyURL string) error
+}
+
+// Proxy is the host-side HTTP proxy https-mode Services are served through.
+type Proxy interface {
+	SetRoutes(routes map[string][]netip.AddrPort)
 }
 
 // Firewall installs the VIP -> pod DNAT.
@@ -37,9 +42,12 @@ type Controller struct {
 	kube  kubernetes.Interface
 	ts    Tailscale
 	fw    Firewall
-	class string
-	node  string
-	poll  time.Duration
+	proxy Proxy
+	// proxyURL is where tailscaled reaches proxy.
+	proxyURL string
+	class    string
+	node     string
+	poll     time.Duration
 
 	// owned is every Tailscale Service name this process has managed, so
 	// ones whose Kubernetes Service was deleted still get withdrawn. A
@@ -50,9 +58,11 @@ type Controller struct {
 }
 
 // New returns a Controller for Services with loadBalancerClass class.
-func New(kube kubernetes.Interface, ts Tailscale, fw Firewall, class, node string) *Controller {
+// https-mode Services are proxied by tailscaled to proxyURL, which serves
+// proxy.
+func New(kube kubernetes.Interface, ts Tailscale, fw Firewall, proxy Proxy, proxyURL, class, node string) *Controller {
 	return &Controller{
-		kube: kube, ts: ts, fw: fw, class: class, node: node,
+		kube: kube, ts: ts, fw: fw, proxy: proxy, proxyURL: proxyURL, class: class, node: node,
 		poll:    15 * time.Second,
 		owned:   make(map[tailcfg.ServiceName]bool),
 		waiting: make(map[tailcfg.ServiceName]bool),
@@ -121,11 +131,11 @@ func (c *Controller) Reconcile(ctx context.Context, svcs []*corev1.Service, eps 
 	for _, n := range plan.Managed {
 		c.owned[n] = true
 	}
-	want := make([]tailcfg.ServiceName, 0, len(local))
+	want := make([]tailscale.ServiceSpec, 0, len(local))
 	for _, h := range local {
-		want = append(want, h.Name)
+		want = append(want, tailscale.ServiceSpec{Name: h.Name, HTTPS: h.HTTPS})
 	}
-	if err := c.ts.SyncServices(ctx, want, c.owned); err != nil {
+	if err := c.ts.SyncServices(ctx, want, c.owned, c.proxyURL); err != nil {
 		return err
 	}
 
@@ -138,7 +148,11 @@ func (c *Controller) Reconcile(ctx context.Context, svcs []*corev1.Service, eps 
 
 	var dnat []firewall.ServiceDNAT
 	var ready []Hosted
+	routes := make(map[string][]netip.AddrPort)
 	for _, h := range local {
+		if h.HTTPS && suffix != "" {
+			routes[h.Name.WithoutPrefix()+"."+suffix] = h.Ports[0].Backends
+		}
 		var v4 []netip.Addr
 		for _, ip := range vips[h.Name] {
 			if ip.Is4() {
@@ -157,12 +171,16 @@ func (c *Controller) Reconcile(ctx context.Context, svcs []*corev1.Service, eps 
 			delete(c.waiting, h.Name)
 		}
 		ready = append(ready, h)
+		if h.HTTPS {
+			continue // tailscaled terminates on the VIP and proxies to us
+		}
 		for _, vip := range v4 {
 			for _, p := range h.Ports {
 				dnat = append(dnat, firewall.ServiceDNAT{VIP: vip, Proto: p.Proto, Port: p.Port, Backends: p.Backends})
 			}
 		}
 	}
+	c.proxy.SetRoutes(routes)
 	if err := c.fw.SetServices(dnat, plan.TailnetOnly); err != nil {
 		return err
 	}

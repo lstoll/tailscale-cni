@@ -3,11 +3,13 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/netip"
 	"slices"
 	"testing"
 
 	"github.com/lstoll/tailscale-cni/internal/firewall"
+	"github.com/lstoll/tailscale-cni/internal/tailscale"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -142,15 +144,19 @@ func portsEqual(a, b []Port) bool {
 
 type fakeTS struct {
 	st     *ipnstate.Status
-	hosted []tailcfg.ServiceName
+	hosted []tailscale.ServiceSpec
 	owned  map[tailcfg.ServiceName]bool
 }
 
 func (f *fakeTS) Status(context.Context) (*ipnstate.Status, error) { return f.st, nil }
-func (f *fakeTS) SyncServices(_ context.Context, want []tailcfg.ServiceName, owned map[tailcfg.ServiceName]bool) error {
+func (f *fakeTS) SyncServices(_ context.Context, want []tailscale.ServiceSpec, owned map[tailcfg.ServiceName]bool, proxyURL string) error {
 	f.hosted, f.owned = slices.Clone(want), owned
 	return nil
 }
+
+type fakeProxy struct{ routes map[string][]netip.AddrPort }
+
+func (f *fakeProxy) SetRoutes(r map[string][]netip.AddrPort) { f.routes = r }
 
 type fakeFW struct {
 	svcs []firewall.ServiceDNAT
@@ -178,22 +184,32 @@ func TestReconcile(t *testing.T) {
 	ctx := context.Background()
 	web := lbService("default", "web", tcpPort("", 80, "8080"))
 	pending := lbService("default", "pending", tcpPort("", 80, "8080"))
+	app := lbService("default", "app", tcpPort("", 80, "8080"))
+	app.Annotations = map[string]string{AnnotationMode: ModeHTTPS}
 	eps := []*discoveryv1.EndpointSlice{
 		slice("default", "web", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.5", node, true}),
 		slice("default", "pending", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.6", node, true}),
+		slice("default", "app", []discoveryv1.EndpointPort{slicePortTCP("", 8080)}, ep{"10.42.1.7", node, true}),
 	}
-	kube := fake.NewClientset(web, pending)
+	svcs := []*corev1.Service{web, pending, app}
+	kube := fake.NewClientset(web, pending, app)
 	ts := &fakeTS{st: statusWithVIPs(t, tailcfg.ServiceIPMappings{
 		"svc:web": {netip.MustParseAddr("100.100.1.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")},
+		"svc:app": {netip.MustParseAddr("100.100.1.2")},
 	})}
 	fw := &fakeFW{}
-	c := New(kube, ts, fw, DefaultLoadBalancerClass, node)
+	px := &fakeProxy{}
+	c := New(kube, ts, fw, px, "http://127.0.0.1:9180", DefaultLoadBalancerClass, node)
 
-	if err := c.Reconcile(ctx, []*corev1.Service{web, pending}, eps); err != nil {
+	if err := c.Reconcile(ctx, svcs, eps); err != nil {
 		t.Fatal(err)
 	}
-	if want := []tailcfg.ServiceName{"svc:pending", "svc:web"}; !slices.Equal(ts.hosted, want) {
+	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true}, {Name: "svc:pending"}, {Name: "svc:web"}}; !slices.Equal(ts.hosted, want) {
 		t.Errorf("advertised %v, want %v", ts.hosted, want)
+	}
+	// The https Service is proxied, not DNATed.
+	if want := map[string][]netip.AddrPort{"app.tail1234.ts.net": {netip.MustParseAddrPort("10.42.1.7:8080")}}; !maps.EqualFunc(px.routes, want, slices.Equal) {
+		t.Errorf("proxy routes = %v, want %v", px.routes, want)
 	}
 	// Only the approved Service gets DNAT, and only its IPv4 VIP.
 	wantFW := []firewall.ServiceDNAT{{
@@ -206,8 +222,8 @@ func TestReconcile(t *testing.T) {
 		t.Errorf("firewall = %+v, want %+v", fw.svcs, wantFW)
 	}
 	// Ports are locked even before control approves the node as a host.
-	if len(fw.only) != 2 {
-		t.Errorf("tailnet-only = %v, want web and pending backends", fw.only)
+	if len(fw.only) != 3 {
+		t.Errorf("tailnet-only = %v, want web, pending and app backends", fw.only)
 	}
 	got, err := kube.CoreV1().Services("default").Get(ctx, "web", metav1.GetOptions{})
 	if err != nil {
@@ -223,10 +239,10 @@ func TestReconcile(t *testing.T) {
 
 	// The web pod goes away: withdraw web, keep it owned so it's removed.
 	eps[0] = slice("default", "web", []discoveryv1.EndpointPort{slicePortTCP("", 8080)})
-	if err := c.Reconcile(ctx, []*corev1.Service{web, pending}, eps); err != nil {
+	if err := c.Reconcile(ctx, svcs, eps); err != nil {
 		t.Fatal(err)
 	}
-	if want := []tailcfg.ServiceName{"svc:pending"}; !slices.Equal(ts.hosted, want) {
+	if want := []tailscale.ServiceSpec{{Name: "svc:app", HTTPS: true}, {Name: "svc:pending"}}; !slices.Equal(ts.hosted, want) {
 		t.Errorf("advertised %v, want %v", ts.hosted, want)
 	}
 	if !ts.owned["svc:web"] {

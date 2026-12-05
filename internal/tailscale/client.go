@@ -7,6 +7,7 @@ import (
 	"net/netip"
 
 	"tailscale.com/client/local"
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/preftype"
@@ -207,4 +208,9 @@ func firstIPv4(addrs []netip.Addr) netip.Addr {
 		}
 	}
 	return netip.Addr{}
+}
+
+// WhoIs looks up the tailnet peer at addr (an IP or IP:port).
+func (c *Client) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, error) {
+	return c.lc.WhoIs(ctx, addr)
 }
